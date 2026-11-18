@@ -14,7 +14,7 @@ TRITON_NPU_BENCH_PROFILER_MODE=torch_npu retains the original profiler and pipe-
 counters. The optional PROFILER_MODE=mspti instead collects kernel timestamps through CANN's
 KernelMonitor without offline export. It requires the mspti Python package and
 libmspti.so preloaded before Python starts; utilization metrics are unavailable.
-The CSV reader and minimum-confirmation algorithm are shared by both modes.
+msPTI computes series scores in memory. Both modes share minimum confirmation and the final CSV reports.
 
 ## Repeating decisions
 
@@ -47,7 +47,7 @@ These files contain per-decision statistics, not raw profiler samples.
   their quantile estimator; default reports identify median and 20%/80% quantiles.
 - TRITON_AUTOTUNE_REPORT_TIMING=1 prints the existing stage totals. The CV rough pass is
   charged to slow_filter; there is no separate NPU fast filter or calibration stage.
-  Measurements includes every profiler batch and its CSV processing.
+  Measurements includes profiling and score processing for every batch.
 - TRITON_NPU_BENCH_LOG_LEVEL=brief or detailed prints generation, compilation and actual
   profiler batch counts, including the active/warmup used. off is the default.
 

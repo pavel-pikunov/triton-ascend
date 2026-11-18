@@ -22,7 +22,7 @@ def configure(monkeypatch, **values):
 def profiles(monkeypatch, testing, batches):
     counts = []
 
-    def profile(funcs, warmup, active, buffer, directory, config):
+    def profile(funcs, warmup, active, buffer, directory, config, *args):
         values = batches[len(counts)]
         counts.append((warmup, active))
         rows = [("kernel", "Vector", duration) for value in values for duration in [999.] * warmup + [value] * active]
@@ -100,7 +100,7 @@ def test_interleaved_batches_confirm_each_minimum_across_history(backend, monkey
 def test_quantile_trimming_requires_ten_active_samples(backend, monkeypatch, active):
     configure(monkeypatch, ACTIVE=active, STABILITY_RUNS=1)
 
-    def profile(funcs, warmup, active, buffer, directory, config):
+    def profile(funcs, warmup, active, buffer, directory, config, *args):
         Path(directory).mkdir(parents=True)
         durations = [999.] * warmup + [10.] * (active - 1) + [100.]
         pd.DataFrame({"Name": "kernel", "Type": "Vector", "Duration(us)":
@@ -234,8 +234,9 @@ def test_current_profiler_rejects_unknown_export_mode(backend, monkeypatch, tmp_
 
 
 @pytest.mark.parametrize("cold", [False, True])
-@pytest.mark.parametrize("failure", [None, "start", "stop", "kernel", "empty", "timestamps"])
-def test_mspti_records_use_the_same_collector(backend, monkeypatch, tmp_path, cold, failure):
+@pytest.mark.parametrize("failure, keep_res", [(None, False), (None, True), ("start", False), ("stop", False),
+                                               ("kernel", False), ("empty", False), ("timestamps", False)])
+def test_mspti_scores_in_memory(backend, monkeypatch, tmp_path, cold, failure, keep_res):
     import sys
     from enum import Enum
     import torch
@@ -266,34 +267,41 @@ def test_mspti_records_use_the_same_collector(backend, monkeypatch, tmp_path, co
             queued.clear()
             return Result.ERROR if failure == "stop" else Result.MSPTI_SUCCESS
 
-    def forbidden(**kwargs):
-        pytest.fail("msPTI must not start a torch_npu profiler or CANN exporter")
+    def forbidden(*args, **kwargs):
+        pytest.fail("msPTI must not use the CSV collector or start torch_npu profiling")
 
     monkeypatch.setitem(sys.modules, "mspti", SimpleNamespace(KernelMonitor=Monitor, MsptiResult=Result))
     monkeypatch.setattr(torch_npu.profiler, "profile", forbidden)
+    monkeypatch.setattr(backend.testing, "_collect_prof_result", forbidden)
     monkeypatch.setattr(backend.policy, "export_npu_summary", forbidden)
     monkeypatch.setattr(torch.npu, "synchronize", lambda: calls.append("sync"))
     monkeypatch.setenv("TRITON_NPU_BENCH_PROFILER_MODE", "mspti")
-    buffer = SimpleNamespace(sum=lambda: enqueue("unknown_eviction_name", 9000)) if cold else None
+    buffer = SimpleNamespace(sum=lambda: enqueue("ReduceSum_cache", 9000)) if cold else None
     launched = []
 
     def kernel():
         if failure == "kernel":
             raise RuntimeError("kernel launch failed")
         launched.append(1)
-        enqueue("kernel", 0 if failure == "timestamps" else 2000 + len(launched))
+        enqueue("kernel_0", 0 if failure == "timestamps" else 2000 + len(launched))
+
+    def score():
+        return backend.testing._profile_npu_batch([kernel], 1, 3, buffer, str(tmp_path), None, "kernel",
+                                                  keep_res=keep_res)
 
     if failure:
         with pytest.raises(RuntimeError, match="msPTI|kernel launch failed"):
-            backend.testing._profile_npu_batch([kernel], 1, 3, buffer, str(tmp_path), None)
-        assert not (tmp_path / "kernel_details.csv").exists()
+            score()
         assert calls.count("stop") == calls.count("start") - (failure == "start")
     else:
-        backend.testing._profile_npu_batch([kernel], 1, 3, buffer, str(tmp_path), None)
-        frame = backend.testing._read_npu_profile(tmp_path)
-        assert calls.count("start") == calls.count("stop") == (2 if cold else 1)
-        assert len(launched) == 4 and len(frame) == (8 if cold else 4)
-        assert len(frame[frame["Type"] == "ReduceSum"]) == (4 if cold else 0)
-        assert frame["Start Time(us)"].is_monotonic_increasing
-        score = backend.testing._collect_prof_result(tmp_path, [kernel], 1, 3, "kernel", cold)
-        assert np.isclose(score, .002003, rtol=0, atol=1e-12)
+        assert np.isclose(score(), .002003, rtol=0, atol=1e-12)
+        assert calls.count("start") == calls.count("stop") == 1
+        assert len(launched) == 4
+    trace = tmp_path / "kernel_details.csv"
+    if keep_res:
+        with trace.open(newline="", encoding="utf-8") as stream:
+            rows = list(csv.DictReader(stream))
+        assert len(rows) == (8 if cold else 4)
+        assert sum(row["Type"] == "ReduceSum" for row in rows) == (4 if cold else 0)
+    else:
+        assert not trace.exists()

@@ -22,7 +22,6 @@ import builtins
 import math
 import multiprocessing
 import os
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -122,12 +121,15 @@ def do_bench_npu(
         warmup = max(1, math.ceil(active / 10))
         selected = [funcs[index] for index in pending] * confirmations
         batch_path = os.path.join(torch_path, f"batch_{batch}") if batches > 1 else torch_path
-        _profile_npu_batch(selected, warmup, active, buffer, batch_path, experimental_config)
-        try:
-            scores = _collect_prof_result(batch_path, selected, warmup, active, target_kernel_name, clear_l2_cache,
-                                          (lower, upper) if active >= 10 else (0, 1))
-        finally:
-            _rm_dic(keep_res, torch_path)
+        quantiles = (lower, upper) if active >= 10 else (0, 1)
+        scores = _profile_npu_batch(selected, warmup, active, buffer, batch_path, experimental_config,
+                                    target_kernel_name, quantiles, keep_res)
+        if scores is None:
+            try:
+                scores = _collect_prof_result(batch_path, selected, warmup, active, target_kernel_name, clear_l2_cache,
+                                              quantiles)
+            finally:
+                _rm_dic(keep_res, torch_path)
         if len(selected) == 1:
             scores = [scores]
         for position, index in enumerate(pending):
@@ -154,15 +156,20 @@ def do_bench_npu(
     return time_cost[0] if len(funcs) == 1 else time_cost
 
 
-def _profile_npu_batch(funcs, warmup, active, buffer, torch_path, experimental_config):
+def _profile_npu_batch(funcs, warmup, active, buffer, torch_path, experimental_config, target_kernel_name=None,
+                       quantiles=(0, 1), keep_res=False):
     import torch
     import torch_npu
 
     mode = os.getenv("TRITON_NPU_BENCH_PROFILER_MODE", "torch_npu").strip().lower()
     if mode not in ("torch_npu", "mspti"):
         raise ValueError("Invalid TRITON_NPU_BENCH_PROFILER_MODE")
+    if mode == "mspti":
+        return _mspti_npu_profile(funcs, warmup, active, buffer, target_kernel_name, quantiles,
+                                  torch_path if keep_res else None)
+
     total = warmup + active
-    profile = _mspti_npu_profile(torch_path, buffer) if mode == "mspti" else torch_npu.profiler.profile(
+    profile = torch_npu.profiler.profile(
         activities=[torch_npu.profiler.ProfilerActivity.NPU],
         on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(torch_path),
         record_shapes=False,
@@ -182,50 +189,81 @@ def _profile_npu_batch(funcs, warmup, active, buffer, torch_path, experimental_c
                 torch.npu.synchronize()
 
 
-@contextmanager
-def _mspti_npu_profile(torch_path, buffer):
-    import csv
+def _mspti_npu_profile(funcs, warmup, active, buffer, target_kernel_name, quantiles, trace_dir=None):
     import torch
     from mspti import KernelMonitor, MsptiResult
 
-    monitor, rows = KernelMonitor(), []
+    total = warmup + active
+    records = []
+    trace = [] if trace_dir is not None else None
+    seen_records = False
 
     def capture(data):
-        rows.append((data.name, data.start, data.end, data.type))
+        nonlocal seen_records
+        seen_records = True
+        name = data.name
+        is_eviction = buffer is not None and "reducesum" in name.lower()
+        if trace is not None:
+            trace.append((data.start, data.end - data.start, name, data.type, is_eviction))
+        if is_eviction or (target_kernel_name is not None and target_kernel_name not in name):
+            return
+        records.append((data.start, data.end - data.start))
 
-    @contextmanager
-    def record():
-        result = monitor.start(capture)
+    monitor = KernelMonitor()
+    torch.npu.synchronize()
+    result = monitor.start(capture)
+    if result != MsptiResult.MSPTI_SUCCESS:
+        raise RuntimeError(f"msPTI start failed: {result}")
+    try:
+        for fn in funcs:
+            for _ in builtins.range(total):
+                if buffer is not None:
+                    buffer.sum()
+                    torch.npu.synchronize()
+                fn()
+                torch.npu.synchronize()
+    finally:
+        result = monitor.stop()
         if result != MsptiResult.MSPTI_SUCCESS:
-            raise RuntimeError(f"msPTI start failed: {result}")
-        try:
-            yield
-        finally:
-            result = monitor.stop()
-            if result != MsptiResult.MSPTI_SUCCESS:
-                raise RuntimeError(f"msPTI stop failed: {result}")
+            raise RuntimeError(f"msPTI stop failed: {result}")
 
-    cache_names = set()
-    if buffer is not None:
-        # msPTI reports kernel types, not operator types; identify the eviction kernel once.
-        with record():
-            buffer.sum()
-            torch.npu.synchronize()
-        if not rows:
-            raise RuntimeError("msPTI did not record the L2 eviction kernel; check LD_PRELOAD and CANN support")
-        cache_names = {row[0] for row in rows}
-        rows.clear()
-    with record():
-        yield
-    if not rows or any(start <= 0 or end <= start for _, start, end, _ in rows):
+    expected_rows = len(funcs) * total
+    if not expected_rows or not seen_records or any(start <= 0 or duration <= 0 for start, duration in records):
         raise RuntimeError("msPTI returned missing or invalid kernel timestamps; check LD_PRELOAD and CANN support")
-    rows.sort(key=lambda row: row[1])
-    os.makedirs(torch_path, exist_ok=True)
-    with open(os.path.join(torch_path, "kernel_details.csv"), "w", newline="", encoding="utf-8") as output:
-        writer = csv.writer(output)
-        writer.writerow(("Name", "Type", "Start Time(us)", "Duration(us)", "Accelerator Core"))
-        writer.writerows((name, "ReduceSum" if name in cache_names else kind, start / 1e3, (end - start) / 1e3, kind)
-                         for name, start, end, kind in rows)
+
+    if trace is not None:
+        import csv
+
+        trace.sort(key=lambda row: row[0])
+        os.makedirs(trace_dir, exist_ok=True)
+        with open(os.path.join(trace_dir, "kernel_details.csv"), "w", newline="", encoding="utf-8") as output:
+            writer = csv.writer(output)
+            writer.writerow(("Name", "Type", "Start Time(us)", "Duration(us)", "Accelerator Core"))
+            writer.writerows((name, "ReduceSum" if is_eviction else kind, start / 1e3, duration / 1e3, kind)
+                             for start, duration, name, kind, is_eviction in trace)
+
+    actual_rows = len(records)
+    mul, remainder = divmod(actual_rows, expected_rows)
+    if not mul or remainder or (mul > 1 and not all(fn is funcs[0] for fn in funcs)):
+        if target_kernel_name is not None:
+            raise ProfilerResultMismatchError(target_kernel_name, expected_rows, actual_rows)
+        raise RuntimeError(f"msPTI recorded {actual_rows} kernel events for {expected_rows} launches")
+
+    records.sort(key=lambda row: row[0])
+    durations = [duration for _, duration in records]
+    warmup *= mul
+    total *= mul
+    scores = []
+    for offset in builtins.range(0, actual_rows, total):
+        samples = durations[offset + warmup:offset + total]
+        if mul > 1:
+            samples = [sum(samples[index:index + mul]) for index in builtins.range(0, len(samples), mul)]
+        if active >= 10 and quantiles != (0, 1):
+            start, end = (int(active * quantile) for quantile in quantiles)
+            samples = sorted(samples)[start:max(start + 1, end)]
+        scores.append(sum(samples) / len(samples) / 1e6)
+
+    return scores[0] if len(funcs) == 1 else scores
 
 
 def _rm_dic(keep_res, torch_path):

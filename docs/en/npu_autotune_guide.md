@@ -81,15 +81,11 @@ python -c 'from mspti import KernelMonitor, MsptiResult'
 
 msPTI is supported on Ascend 950 products and requires CANN's `mspti` Python package.
 It must not run together with another profiler. Missing support or invalid timestamps
-raise an error; the benchmark does not silently switch timing methods.
-The callback copies kernel names and integer nanosecond timestamps; durations are subtracted
-before conversion to microseconds. Records are sorted once by start time and written to a
-minimal temporary kernel_details.csv for the existing collector and utils. No CANN database,
-timeline or summary export is invoked. Capture is O(R), ordering O(R log R), and storage O(R).
-The launch loop and minimum confirmation are shared with the existing paths.
-For cold mode, one extra eviction-only capture identifies the cache kernel's actual name;
-its records are excluded from scoring. Pipe-utilization metrics are unavailable in msPTI mode.
-Set PROFILER_MODE=torch_npu to restore offline export.
+raise an error. As in the PR, the callback matches the target kernel name by substring and
+skips ReduceSum events in cold mode. It stores start times and durations in memory.
+The batch sorts records by start time and passes scores to the shared minimum-confirmation loop.
+Set PROFILER_MODE=torch_npu to collect pipe-utilization counters. In msPTI mode, keep_res=True
+also writes a raw CSV without using it for score calculation.
 Hardware latency and agreement with the torch_npu profiler still require an A5 run.
 
 [Test-only repetitions, CSV and reports](npu_benchmark_comparison.md) remain available.
