@@ -17,8 +17,8 @@ The original CV event-based sorting and time-limit pruning remain in place.
 3. Keep each candidate's N smallest scores from its history. Its minimum is confirmed when
    all N scores, including the minimum itself, are at most `minimum * (1 + tolerance)`.
    Retry only candidates whose minima are not confirmed.
-4. Outside CV, only before batch 2, calculate a common active count from the fastest ordinary
-   mean of batch 1: `max(active, ceil(budget_ms / fastest_mean_ms))`. If active increases,
+4. Outside CV, only before batch 2, calculate a common active count using the lowest series
+   score of batch 1: `max(active, ceil(budget_ms / min_score_ms))`. If active increases,
    discard the previous scores of pending candidates. Confirmed candidates retain their scores.
    There is no later recalculation and no separate calibration session. CV never uses this budget.
 5. Select the smallest retained score across candidates. An exhausted candidate still returns

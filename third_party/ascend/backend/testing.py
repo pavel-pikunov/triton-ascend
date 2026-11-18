@@ -71,7 +71,7 @@ def do_bench_npu(
     _active_limit=None,
 ):
     """Confirm minima when TRITON_NPU_BENCH_STABILITY_RUNS > 1, within STABILITY_TOLERANCE.
-    Retry budgets use ordinary means from the first profile.
+    Retry budgets use the lowest series score from the first batch.
     """
     import torch
     import torch_npu
@@ -123,10 +123,9 @@ def do_bench_npu(
         selected = [funcs[index] for index in pending] * confirmations
         batch_path = os.path.join(torch_path, f"batch_{batch}") if batches > 1 else torch_path
         _profile_npu_batch(selected, warmup, active, buffer, batch_path, experimental_config)
-        means = []
         try:
             scores = _collect_prof_result(batch_path, selected, warmup, active, target_kernel_name, clear_l2_cache,
-                                          (lower, upper) if active >= 10 else (0, 1), means)
+                                          (lower, upper) if active >= 10 else (0, 1))
         finally:
             _rm_dic(keep_res, torch_path)
         if len(selected) == 1:
@@ -141,9 +140,9 @@ def do_bench_npu(
         ]
         if not pending:
             break
-        if batch == 0 and batches > 1 and budget and means and math.isfinite(min(means)):
+        if batch == 0 and batches > 1 and budget and 0 < min(scores) < math.inf:
             previous_active = active
-            active = max(active, math.ceil(budget / min(means)))
+            active = max(active, math.ceil(budget / min(scores)))
             if active != previous_active:
                 for index in pending:
                     histories[index].clear()
