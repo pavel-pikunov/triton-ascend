@@ -44,6 +44,8 @@ import triton
 from triton.runtime.autotuner import Autotuner, Config
 from triton.tools.get_ascend_devices import is_compile_on_910_95
 
+from .. import _autotune_comparison as comparison
+
 from .autoparser import (LowDimsAxesParser, PtrNumsParser, ReductionAxesParser,
                          SplitAxesParser, TilingAxesParser)
 from .dsl_analysis.cv_param_parser import parse_cv_params
@@ -281,6 +283,7 @@ class AutoTilingTuner(Autotuner):
             do_bench,
         )
         self.user_defined_do_bench = do_bench is not None
+        comparison.initialize(self)
         self.hints = reserved_hints
         self.config_hints = config_hints
         self.vv_parser_v2_mode = resolve_vv_parser_v2_mode(self.hints)
@@ -2100,7 +2103,7 @@ class AutoTilingTuner(Autotuner):
 
     def _rough_bench_once(self, fn) -> float:
         di = triton.runtime.driver.active.get_device_interface()
-        di.synchronize()  
+        di.synchronize()
         try:
             start_event = di.Event(enable_timing=True)
             end_event = di.Event(enable_timing=True)
@@ -2231,26 +2234,44 @@ class AutoTilingTuner(Autotuner):
                 self.configs = self.gen_configs + expanded_user_configs
         return key
 
-    def run(self, *args, **kwargs):
-        key = self.generate_key_and_configs(*args, **kwargs)
+
+
+    def run(self, *args, _comparison_pass=False, _comparison_tune_only=False, **kwargs):
+        if not _comparison_pass and comparison.comparison_enabled(self):
+            return comparison.repeat_autotune(self, args, kwargs)
+        timings = None
+        comparison.start_timing(self)
+        key = comparison.call_stage(self, "generation_pruning", self.generate_key_and_configs, *args, **kwargs)
         cache_miss = key not in self.cache
+        reports = comparison.capture_reports(self, cache_miss)
+        comparison.capture_selection(self, key, cache_miss)
         if self.is_simt_mode and kwargs.get('simt_stack_limit', None) is None:
             kwargs['simt_stack_limit'] = self.simt_stack_limit
         used_cached_result = True
         single_config_cache_pending = False
         if cache_miss:
             # prune configs
-            pruned_configs = self.prune_configs(kwargs)
-            if self.enable_ubtuner or len(pruned_configs) > 1:
+            comparison.begin_stage(self, "Generation/pruning", f"Initial combinations: {len(self.configs)}")
+            pruned_configs = comparison.call_stage(self, "generation_pruning", self.prune_configs, kwargs)
+            comparison.log_candidates(self, "Pruning result", len(pruned_configs), len(self.configs))
+            if (self.enable_ubtuner or len(pruned_configs) > 1 or
+                (os.getenv("TRITON_NPU_BENCH_SINGLE_CONFIG", "0") == "1"
+                 and os.getenv("TRITON_BENCH_METHOD", "default").lower() == "npu" and not self.user_defined_do_bench)):
                 used_cached_result = False
                 bench_start = time.time()
-                timings = self._batch_bench(*args, configs=pruned_configs, **kwargs)
+                timings = self._batch_bench(
+                    *args,
+                    configs=pruned_configs,
+                    **({"_report_sink": reports.update} if reports is not None else {}),
+                    **kwargs,
+                )
                 bench_end = time.time()
                 self.bench_time = bench_end - bench_start
                 self.cache[key] = builtins.min(timings, key=timings.get)
                 full_nargs = {**self.nargs, **kwargs, **self.cache[key].all_kwargs()}
                 self.pre_hook(full_nargs, reset_only=True)
                 self.configs_timings = timings
+                comparison.record_scored_candidates(self, timings)
                 config = self.cache[key]
             else:
                 config = pruned_configs[0]
@@ -2265,6 +2286,15 @@ class AutoTilingTuner(Autotuner):
                 f"Triton autotuning for function {self.base_fn.__name__} finished after "
                 f"{self.bench_time:.2f}s; best config selected: {self.best_config};"
             )
+
+        comparison.record_comparison(self, config, timings, cache_miss)
+        comparison.finish_timing(self, cache_miss)
+        comparison.print_winner(self, config, reports)
+
+        if _comparison_tune_only and cache_miss:
+            self.nargs = None
+            gc.collect()
+            return None
 
         if not used_cached_result and self.auto_profile_dir is not None:
             self._profile(*args, config=self.best_config, **kwargs)
@@ -2308,10 +2338,12 @@ class AutoTilingTuner(Autotuner):
             if self.print_autotuning:
                 print(f"[WARN] encounter exception when try ubtune, Details: {e}")
 
-    def _batch_bench(self, *args, configs, **kwargs):
+    def _batch_bench(self, *args, configs, _report_sink=None, **kwargs):
         from triton.compiler.errors import CompileTimeAssertionFailure, MLIRCompilationError
         from triton.runtime.errors import OutOfResources
 
+
+        compile_start = comparison.begin_stage(self, "Compilation", f"Starting: {len(configs)} candidates")
         kernels_call = {config: self._make_kernel_call(*args, config=config, **kwargs) for config in configs}
         run_fns = {}
         self._compile_failed_configs = []
@@ -2361,35 +2393,41 @@ class AutoTilingTuner(Autotuner):
                     self._try_ubtuner(*args, config=config, excp=e, run_fns=run_fns, **kwargs)
                     self._compile_failed_configs.append(config)
 
+        comparison.end_stage(self, "compilation", compile_start)
+        comparison.compilation_result(self, configs, run_fns)
         if len(run_fns) == 0:
             raise RuntimeError(f"No valid triton configs. {type(exc).__name__}: {exc} \nStack trace: {exc_stack}")
-
-        if len(run_fns) == 1:
-            # we ignore expensive profiling method when only single config is left
-            return {config: self.do_bench(fn, quantiles=(0.5, 0.2, 0.8)) for config, fn in run_fns.items()}
-
-        if (self.parser_mode in ("cube", "mix") and self.cv_parse_result is not None):
-            run_fns = self._prune_by_time_limit(run_fns)
 
         use_profiling = os.getenv("TRITON_BENCH_METHOD", "default").lower() == "npu"
         # Respect user-provided benchmarkers even when NPU profiling mode is enabled.
         use_npu_profiling = use_profiling and not self.user_defined_do_bench
+        if (len(run_fns) == 1 and (not use_npu_profiling or os.getenv("TRITON_NPU_BENCH_SINGLE_CONFIG", "0") != "1")):
+            # we ignore expensive profiling method when only single config is left
+            return comparison.bench_events(self, run_fns, _report_sink)
+
+        if (self.parser_mode in ("cube", "mix") and self.cv_parse_result is not None):
+            run_fns = comparison.call_stage(self, "slow_filter", self._prune_by_time_limit, run_fns)
+
         if use_npu_profiling:
             from ..testing import ProfilerResultMismatchError, do_bench_npu
 
-            cv_mode = self.parser_mode in ("cube", "mix") and self.cv_parse_result is not None
+            cv_mode = self.parser_mode in ("cube", "mix") and self.cv_parse_result is not None and len(run_fns) > 1
             warmup = self.cv_warmup if cv_mode else 5
             active = self.cv_repeat if cv_mode else 30
             target_kernel_name = self._resolve_target_kernel_name(kernels_call, run_fns.keys())
             try:
-                time_cost = do_bench_npu(
-                    list(run_fns.values()),
+                time_cost = comparison.profile_npu(
+                    self, do_bench_npu, list(run_fns.values()),
                     warmup=warmup,
                     active=active,
                     clear_l2_cache=True,
                     target_kernel_name=target_kernel_name,
+                    _active_limit=active if cv_mode else None,
                 )
+                if len(run_fns) == 1:
+                    time_cost = [time_cost]
                 assert len(time_cost) == len(run_fns)
+                comparison.profile_scores(run_fns, time_cost, _report_sink)
                 return {config: cost for config, cost in zip(run_fns.keys(), time_cost)}
             except ProfilerResultMismatchError as exc:
                 warnings.warn(
@@ -2399,9 +2437,9 @@ class AutoTilingTuner(Autotuner):
                     RuntimeWarning,
                     stacklevel=2,
                 )
-                return {config: self.do_bench(fn, quantiles=(0.5, 0.2, 0.8)) for config, fn in run_fns.items()}
+                return comparison.bench_events(self, run_fns, _report_sink)
         else:
-            return {config: self.do_bench(fn, quantiles=(0.5, 0.2, 0.8)) for config, fn in run_fns.items()}
+            return comparison.bench_events(self, run_fns, _report_sink)
 
     def _resolve_target_kernel_name(self, kernels_call, configs) -> Optional[str]:
         for config in configs:
@@ -2797,6 +2835,13 @@ def autotune(configs, key, prune_configs_by=None, reset_to_zero=None, restore_va
     :param hints: a dict of autotune hint auguments passed to AutoTilingTuner.
     """
 
+    if os.getenv('TRITON_BENCH_METHOD', 'default').lower() == 'default':
+        from ._legacy_autotuner import autotune as legacy_autotune
+        return legacy_autotune(configs, key, prune_configs_by=prune_configs_by, reset_to_zero=reset_to_zero,
+                               restore_value=restore_value, pre_hook=pre_hook, post_hook=post_hook, warmup=warmup,
+                               rep=rep, use_cuda_graph=use_cuda_graph, do_bench=do_bench, auto_prof_dir=auto_prof_dir,
+                               hints=hints)
+
     def decorator(fn):
         return AutoTilingTuner(fn, fn.arg_names, configs, key, reset_to_zero, restore_value, pre_hook=pre_hook,
                                post_hook=post_hook, prune_configs_by=prune_configs_by, warmup=warmup, rep=rep,
@@ -3144,6 +3189,13 @@ def max_autotune(configs, key, kernel_type="mixcv",
                           Each value must be a list; the Cartesian product of these lists
                           will be combined with each base config.
     """
+    if os.getenv('TRITON_BENCH_METHOD', 'default').lower() == 'default':
+        from ._legacy_autotuner import max_autotune as legacy_max_autotune
+        return legacy_max_autotune(configs, key, kernel_type=kernel_type, prune_configs_by=prune_configs_by,
+                                   reset_to_zero=reset_to_zero, restore_value=restore_value, pre_hook=pre_hook,
+                                   post_hook=post_hook, warmup=warmup, rep=rep, use_cuda_graph=use_cuda_graph,
+                                   do_bench=do_bench, **tuning_params)
+
     def decorator(fn):
         if not configs or len(configs) == 0:
             raise ValueError("[max_autotune] The argument 'configs' cannot be empty. "

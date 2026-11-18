@@ -278,6 +278,13 @@ def vector_kernel(...):
     ...
 ```
 
+## NPU measurement policies and diagnostics
+
+`max_autotune` uses the same environment controls as `autotune`, without added
+benchmark-policy arguments. See [NPU autotune policies](npu_autotune_guide.md).
+The test branch's three benchmark paths, repeated decisions and CSV reports
+are described in [Three benchmark paths](npu_benchmark_comparison.md).
+
 ## Summary
 
 `max_autotune` is an advanced autotuning tool provided by Triton-Ascend, suitable for the following scenarios:

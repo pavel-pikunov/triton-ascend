@@ -289,9 +289,22 @@ This means:
 - non-tiling parameters or compilation parameters (such as GROUP_SIZE_M and multibuffer) are provided explicitly by the user through `hints`;
 - autotune evaluates the combined search space of both parts.
 
+## Optional NPU benchmark policies
+
+The built-in NPU profiler reads environment controls for cache preparation,
+launch counts, quantile boundaries, quality checks, retries, event calibration,
+and slow-filter rounds. No benchmark-policy arguments are added to the decorators.
+See [NPU autotune policies](npu_autotune_guide.md) for defaults and behavior.
+
+This test branch additionally supports repeated autotune decisions,
+and CSV statistics. Winner/timing reports work across all three benchmark paths;
+measurement controls apply only to the current NPU path, except for shared cache mode.
+See [Three benchmark paths](npu_benchmark_comparison.md) for comparison commands,
+stable candidate IDs, compilation-cache reuse and stage-time statistics.
+
 ## Summary
 
-The key extension of Triton-Ascend over community autotune is not a change in user-facing interfaces, but the addition of automatic tiling-candidate generation and tuning on top of the community interface. For most users, the recommended usage is:
+Triton-Ascend extends community autotune with automatic tiling-candidate generation, joint parameter tuning, and optional NPU benchmark policies. For most users, the recommended usage is:
 
 - keep the community-style `@triton.autotune` interface;
 - set `configs=[]`;
