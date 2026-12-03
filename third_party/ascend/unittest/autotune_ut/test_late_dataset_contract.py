@@ -118,6 +118,59 @@ class DatasetContract(unittest.TestCase):
                               ubtune_cfg={"multibuffer": False, "other": 1})
         self.assertEqual(collector.effective_config(cfg), {"tile": 32, "multibuffer": False, "other": 1})
 
+    def test_tuner_orchestration_and_retry(self):
+        def kernel_fn():
+            pass
+        jit = SimpleNamespace(binder=lambda *a, **k: (k,), arg_names=["x"],
+                              cache_key="source", fn=kernel_fn)
+        devices = SimpleNamespace(utils=SimpleNamespace(
+            _load_mod=lambda: SimpleNamespace(unload_profiled_binary=bool)))
+        src = SimpleNamespace(driver=SimpleNamespace(active=devices))
+        cfgs = [SimpleNamespace(all_kwargs=lambda c=c: {"tile": c}, kwargs={"tile": c},
+                                ubtune_cfg={"ub": c == 8}) for c in (4, 8)]
+        events = []
+        class Tuner:
+            fn = jit
+            is_simt_mode = False
+            def generate_key_and_configs(self, *a, **kw):
+                self.configs = cfgs
+                self.nargs = {"x": a[0]}
+            def post_hook(self, full, exception=None):
+                events.append(("post", full["ub"]))
+            def _make_kernel_call(self, *args, config, **kw):
+                def execute(warmup):
+                    events.append(("warmup" if warmup else "profile", collector.effective_config(config)))
+                    return "compiled"
+                return execute
+            def run(self, *args, **kw):
+                events.append(("ordinary", None))
+                return "ordinary result"
+        tuner = Tuner()
+        seen = []
+        def measure(db, compile_one, prepare_call, common, snapshots):
+            seen.append((common["config_index"], common["grid"], common["autotune"]))
+            assert compile_one({}) == prepare_call({})() == "compiled"
+            return (0, 1) if len(seen) <= 2 else (1, 0)
+        data = SimpleNamespace(Dataset=lambda _: contextlib.nullcontext(object()))
+        clock = [0]
+        with patch.dict(sys.modules, {"triton.runtime": src, "a5cost_data": data}), patch.object(
+                collector, "Snapshots", lambda _: SimpleNamespace(restore=lambda: None)), patch.object(
+                collector, "_provenance", lambda: {}), patch.object(collector, "_measure_all", measure), patch.object(
+                collector.time, "monotonic", lambda: clock[0]), patch.dict(collector.os.environ, {}, clear=True):
+            def run():
+                return collector.collect_autotuned(tuner, [8], {"grid": lambda meta: (meta["tile"],)}, "sample.db")
+            with self.assertWarnsRegex(RuntimeWarning, "0 measured"):
+                self.assertEqual(run(), "ordinary result")
+            run()  # backed off; never published as completed
+            self.assertEqual(len(seen), 2)
+            clock[0] += 3
+            run()
+            run()
+        self.assertEqual(len(seen), 4)
+        self.assertEqual(seen[:2], [(0, [4], {"tile": 4, "ub": False}), (1, [8], {"tile": 8, "ub": True})])
+        self.assertEqual(sum(event[0] == "ordinary" for event in events), 4)
+        self.assertEqual(sum(event[0] == "post" for event in events), 4)
+
     def test_mutated_weights_same_filename(self):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "model"
