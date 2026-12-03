@@ -2,7 +2,6 @@
 import copy
 import functools
 import hashlib
-
 import json
 import math
 import os
@@ -295,6 +294,8 @@ def effective_config(config):
 
 
 def _collect(fn, args, kwargs, path, tuner=None, repaired=None):
+    if os.getenv("TRITON_KERNEL_OVERRIDE") == "1":
+        raise ValueError("Disable external kernel overrides for VF collection: a replaced binary has no matching IR")
     if os.getenv("TRITON_COMPILE_ONLY", "").lower() in ("1", "true"):
         raise ValueError("VF dataset collection requires a real A5 launch")
     if os.getenv("TRITON_ASCEND_VF_MODEL") or kwargs.get("vf_late_model"):

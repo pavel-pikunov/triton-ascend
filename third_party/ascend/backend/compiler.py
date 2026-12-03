@@ -137,7 +137,7 @@ def make_ttir(mod, metadata, opt):
     passes.common.add_symbol_dce(pm)
     passes.ttir.add_loop_unroll(pm)
     pm.run(mod)
-    if opt.debug:
+    if opt.debug and not getattr(opt, "vf_dataset_scratch", ""):
         dump_manager = get_dump_manager(metadata["hash"])
         print(f"Dumping intermediate results to {dump_manager.cache_dir}")
         dump_manager.put(str(mod), "kernel.ttir.mlir", binary=False)
@@ -257,7 +257,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=False):
                                           set_workspace_multibuffer=set_workspace_multibuffer)
         _export_coalesce_metadata(mod, metadata)
 
-        if opt.debug:
+        if opt.debug and not getattr(opt, "vf_dataset_scratch", ""):
             dump_manager = get_dump_manager(metadata["hash"])
             dump_manager.put(str(mod), "kernel.ttadapter.mlir", binary=False)
 
@@ -694,11 +694,11 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
                 check=True
             )
         except subprocess.CalledProcessError as e:
-            if opt.debug:
+            if opt.debug and not getattr(opt, "vf_dataset_scratch", ""):
                 _save_npuir_debug_output(e.stdout, e.stderr, tmpdir, metadata["hash"])
             raise
 
-        if opt.debug:
+        if opt.debug and not getattr(opt, "vf_dataset_scratch", ""):
             _save_npuir_debug_output(ret.stdout, ret.stderr, tmpdir, metadata["hash"])
 
         stdout_str = ret.stdout.decode('utf-8') if ret.stdout else ''
@@ -920,11 +920,11 @@ def linalg_to_bin_enable_npu_compile_A2_A3(linalg: str, metadata, opt):
                 check=True
             )
         except subprocess.CalledProcessError as e:
-            if opt.debug:
+            if opt.debug and not getattr(opt, "vf_dataset_scratch", ""):
                 _save_npuir_debug_output(e.stdout, e.stderr, tmpdir, metadata["hash"])
             raise
 
-        if opt.debug:
+        if opt.debug and not getattr(opt, "vf_dataset_scratch", ""):
             _save_npuir_debug_output(ret.stdout, ret.stderr, tmpdir, metadata["hash"])
 
         stdout_str = ret.stdout.decode('utf-8') if ret.stdout else ''

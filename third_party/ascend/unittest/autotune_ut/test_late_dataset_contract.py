@@ -171,6 +171,12 @@ class DatasetContract(unittest.TestCase):
         self.assertEqual(sum(event[0] == "ordinary" for event in events), 4)
         self.assertEqual(sum(event[0] == "post" for event in events), 4)
 
+    def test_external_binary_override_never_gets_a_label(self):
+        with patch.dict(collector.os.environ, {"TRITON_KERNEL_OVERRIDE": "1"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "matching IR"):
+                collector.collect_fixed(None, (), {}, "unused.db")
+        self.assertFalse(collector.in_collection())
+
     def test_mutated_weights_same_filename(self):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "model"

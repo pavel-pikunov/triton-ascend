@@ -46,6 +46,8 @@ measurement. Failed or empty groups remain available for retry on later launches
 with in-process backoff up to five minutes. Checksums distinguish changed compiler outputs. The database is
 bounded to 10 GB by the storage library and fails visibly if full. Binaries
 and intermediate compiler caches live in a temporary directory per candidate.
+Explicit debug dumps for transient candidates are suppressed. External binary
+overrides must be disabled because a replacement binary has no matching captured IR.
 A hard process kill can leave its last temporary directory. The ordinary Triton
 cache stays separate.
 
