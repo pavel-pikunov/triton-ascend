@@ -497,7 +497,12 @@ class UBTuner(KernelInterface):
         nargs = dict(zip(self.arg_names, args))
         nargs.update(kwargs)
         key_args = {k: nargs[k] for k in self.key if k in nargs}
-        return tuple(sorted(key_args.items()))
+        key = tuple(sorted(key_args.items()))
+        weights = kwargs.get("vf_late_model") or os.getenv("TRITON_ASCEND_VF_MODEL")
+        if weights:
+            from .._late_dataset import model_decision_key
+            key = model_decision_key(key, weights, ())
+        return key
 
     def run(self, *args: Any, **kwargs: Any):
         """Run UB tuning: first try without tuner, if UB overflow, tune and retry."""

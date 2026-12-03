@@ -31,10 +31,11 @@ class DatasetContract(unittest.TestCase):
                              [(m, None, u) for m in ("max-parallel", "all-op") for u in (1, 2, 4, 8)])
 
     def test_compiler_options_replace_conflicting_values(self):
-        argv = ["compile", "--vf-fusion-mode=max-parallel", "--enable-vf-fusion=false", "--original=42"]
+        argv = ["compile", "-vf-fusion-mode", "max-parallel", "--enable-vf-fusion", "false", "--original=42"]
         opt = SimpleNamespace(vf_late_model="", vf_dataset_variant="sim-fuse:7:2", vf_dataset_scratch="/tmp/test")
         collector.apply_compiler_options(argv, opt)
-        self.assertIn("--original=42", argv)
+        self.assertEqual(argv.count("--original=42"), 1)
+        self.assertNotIn("false", argv)
         self.assertIn("--vf-selected-fusion=7", argv)
         self.assertIn("--vf-loops-unroll-factor=2", argv)
         self.assertEqual([x for x in argv if x.startswith("--vf-fusion-mode")], ["--vf-fusion-mode=sim-fuse"])
@@ -170,6 +171,73 @@ class DatasetContract(unittest.TestCase):
         self.assertEqual(seen[:2], [(0, [4], {"tile": 4, "ub": False}), (1, [8], {"tile": 8, "ub": True})])
         self.assertEqual(sum(event[0] == "ordinary" for event in events), 4)
         self.assertEqual(sum(event[0] == "post" for event in events), 4)
+
+    def test_same_path_replacement_retimes_tiles_in_one_tuner(self):
+        # Exercise the actual Autotuner.run/cache, without a Triton installation
+        # or device. Only the benchmark and device driver are substituted.
+        repo = Path(__file__).resolve().parents[4]
+        path = repo / "python/triton/runtime/autotuner.py"
+        spec = importlib.util.spec_from_file_location("vf_test_runtime.autotuner", path)
+        mod = importlib.util.module_from_spec(spec)
+        driver = SimpleNamespace(active=SimpleNamespace(get_current_target=lambda: SimpleNamespace(backend="npu")))
+        deps = {"vf_test_runtime.jit": SimpleNamespace(KernelInterface=object),
+                "vf_test_runtime.errors": SimpleNamespace(OutOfResources=RuntimeError),
+                "vf_test_runtime.driver": SimpleNamespace(driver=driver),
+                "triton.backends.ascend._late_dataset": collector}
+        with patch.dict(sys.modules, deps), tempfile.TemporaryDirectory() as d:
+            spec.loader.exec_module(mod)
+            weights = Path(d) / "model.pt"
+            weights.write_bytes(b"old")
+            env = {"TRITON_ASCEND_VF_MODEL": str(weights)}
+            with patch.dict(collector.os.environ, env, clear=True):
+                tuner = mod.Autotuner.__new__(mod.Autotuner)
+                tuner.arg_names, tuner.keys, tuner.cache = ["n"], ["n"], {}
+                tuner.configs = [mod.Config({"tile": 4}), mod.Config({"tile": 8})]
+                tuner._vf_model_configs = ()
+                tuner.prune_configs = lambda kw: tuner.configs
+                tuner.pre_hook = lambda *a, **k: None
+                tuner.fn = SimpleNamespace(run=lambda *a, **kw: kw["tile"])
+                seen = []
+                def bench(*a, config, **kw):
+                    seen.append(config.kwargs["tile"])
+                    return float(config.kwargs["tile"] != (4 if weights.read_bytes() == b"old" else 8))
+                tuner._bench = bench
+                self.assertEqual(tuner.run(64), 4)
+                self.assertEqual(tuner.run(64), 4)
+                self.assertEqual(len(seen), 2)
+                new = Path(d) / "next"
+                new.write_bytes(b"new")
+                stamp = weights.stat().st_mtime_ns
+                collector.os.utime(new, ns=(stamp, stamp))
+                new.replace(weights)  # same path, size, and mtime
+                self.assertEqual(tuner.run(64), 8)
+                self.assertEqual(tuner.run(64), 8)
+                self.assertEqual(len(seen), 4)
+                self.assertEqual(len(tuner.cache), 2)
+
+    def test_selection_snapshot_and_option_identity(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(collector.os.environ, {}, clear=True):
+            f = Path(d) / "weights.pt"
+            f.write_bytes(b"aaa")
+            options = {"vf_late_model": str(f)}
+            collector.bind_weights(options)
+            opts = SimpleNamespace(**options, vf_dataset_variant="")
+            argv = ["compile", "--target=Ascend910_9589", "-enable-vf-fusion=false", "--append-bisheng-options=X"]
+            collector.apply_compiler_options(argv, opts, d)
+            pinned = Path([s.split("=", 1)[1] for s in argv if s.startswith("--vf-late-model=")][0])
+            self.assertEqual(pinned.read_bytes(), b"aaa")
+            self.assertIn("--append-bisheng-options=X", argv)
+            self.assertIn("--target=Ascend910_9589", argv)
+            self.assertEqual([x for x in argv if "enable-vf-fusion" in x], ["--enable-vf-fusion=true"])
+            cfg = SimpleNamespace(kwargs={"vf_late_model": str(f)})
+            a = collector.model_decision_key(("fp32",), None, ((1, cfg),))
+            f.write_bytes(b"bbb")
+            self.assertEqual(pinned.read_bytes(), b"aaa")  # in-flight invocation keeps its generation
+            self.assertNotEqual(a, collector.model_decision_key(("fp32",), None, ((1, cfg),)))
+            with self.assertRaisesRegex(RuntimeError, "changed"):
+                collector.bind_weights(options)
+            with tempfile.TemporaryDirectory() as other, self.assertRaisesRegex(RuntimeError, "changed"):
+                collector.apply_compiler_options([], opts, other)
 
     def test_external_binary_override_never_gets_a_label(self):
         with patch.dict(collector.os.environ, {"TRITON_KERNEL_OVERRIDE": "1"}, clear=True):

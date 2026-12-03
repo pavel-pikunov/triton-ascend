@@ -583,8 +583,8 @@ class JITFunction(KernelInterface[T]):
                 if not _late_dataset.in_collection():
                     return _late_dataset.collect_fixed(self, args, dict(kwargs, grid=grid), dataset)
             if weights:
-                from triton.backends.ascend._late_dataset import weights_identity
-                kwargs["vf_late_model"], kwargs["vf_late_model_sha256"] = weights_identity(weights)
+                from triton.backends.ascend._late_dataset import bind_weights
+                bind_weights(kwargs)
 
         # Execute pre run hooks with args and kwargs
         for hook in self.pre_run_hooks:

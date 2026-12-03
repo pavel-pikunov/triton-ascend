@@ -2197,7 +2197,7 @@ class AutoTilingTuner(Autotuner):
         if dtype is None:
             raise NotImplementedError("Not support for non-Tensor inputs")
 
-        key = tuple(key)
+        key = self._decision_key(key, kwargs)
         if key not in self.cache:
             if self.auto_gen_config:
                 self.cv_parse_result = self._autoparse_axis_params(all_args)
@@ -2273,6 +2273,7 @@ class AutoTilingTuner(Autotuner):
         else:
             config = self.cache[key]
 
+        self._check_model_key(key, kwargs)
         self.best_config = config
         if dataset and cache_miss and self.enable_ubtuner:
             from .. import _late_dataset

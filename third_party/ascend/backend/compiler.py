@@ -681,7 +681,7 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
 
         if opt.vf_dataset_variant or opt.vf_late_model:
             from ._late_dataset import apply_compiler_options
-            apply_compiler_options(cmd_list, opt)
+            apply_compiler_options(cmd_list, opt, tmpdir)
         if opt.debug or os.getenv("TRITON_PRINT_AUTOTUNING", None) == "1":
             print(f"[DEBUG] cmd_list: {' '.join(cmd_list)}")
 
@@ -1159,7 +1159,7 @@ def ttir_to_npubin(mod, metadata, opt):
         )
         if opt.vf_dataset_variant or opt.vf_late_model:
             from ._late_dataset import apply_compiler_options
-            apply_compiler_options(cmd_list, opt)
+            apply_compiler_options(cmd_list, opt, tmpdir)
         ret = subprocess.run(cmd_list, env = env, capture_output = True, check = True)
         if not Path(bin_path).exists():
             error_msg = ret.stderr.decode('utf-8')
@@ -1210,6 +1210,10 @@ class AscendBackend(BaseBackend):
                 if k in opts
             }
             args.setdefault("arch", self.target.arch)
+            if args.get("vf_late_model") or os.getenv("TRITON_ASCEND_VF_MODEL"):
+                # Also covers direct triton.compile(), outside JITFunction.run.
+                from ._late_dataset import bind_weights
+                bind_weights(args)
             options = NPUOptions(**args)
             # Costmodel path should avoid extra BC<->MLIR conversion stages
             # to keep compile-only autotune routing lightweight and stable.

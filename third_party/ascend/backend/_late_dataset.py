@@ -60,22 +60,74 @@ def weights_identity(path):
     return str(path), _file_sha(str(path), s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
 
 
-def apply_compiler_options(argv, opt):
+def bind_weights(options):
+    path = options.get("vf_late_model") or os.getenv("TRITON_ASCEND_VF_MODEL")
+    if not path:
+        return
+    if os.getenv("TRITON_KERNEL_OVERRIDE") == "1":
+        raise ValueError("Disable external kernel overrides for VF model selection")
+    if options.get("vf_dataset_variant") or os.getenv("TRITON_ASCEND_VF_DATASET"):
+        raise ValueError("Choose either VF dataset collection or VF model selection")
+    path, digest = weights_identity(path)
+    expected = options.get("vf_late_model_sha256")
+    if expected and expected != digest:
+        raise RuntimeError("VF model weights changed during compilation; retry the launch")
+    options.update(vf_late_model=path, vf_late_model_sha256=digest)
+
+
+def model_decision_key(key, weights, configs):
+    # Configs may use different weights; preserve their identities and positions.
+    override = tuple((i, weights_identity(c.kwargs["vf_late_model"])) for i, c in configs
+                     if c.kwargs.get("vf_late_model"))
+    return key + (("vf-late-model/v1", weights_identity(weights) if weights else None, override),)
+
+
+def _snapshot_weights(opt, directory):
+    # A probe sweep can take minutes. Keep one immutable generation for the
+    # compiler and its predictor subprocess, even if the user replaces the file.
+    path = Path(directory) / "selection-weights.pt"
+    h = hashlib.sha256()
+    with open(opt.vf_late_model, "rb") as src, path.open("xb") as dst:
+        for chunk in iter(lambda: src.read(1024 * 1024), b""):
+            h.update(chunk)
+            dst.write(chunk)
+    if h.hexdigest() != opt.vf_late_model_sha256:
+        raise RuntimeError("VF model weights changed before selection; retry the launch")
+    return str(path)
+
+
+def _set_switches(argv, switches):
+    # Accept both LLVM spellings (-key and --key), including split arguments.
+    keep = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        i += 1
+        key, eq, _ = arg.partition("=")
+        key = "--" + key.lstrip("-") if key.startswith("-") else key
+        if key not in switches:
+            keep.append(arg)
+        elif not eq and i < len(argv) and (key != "--enable-vf-fusion" or argv[i].lower() in
+                                           ("true", "false", "0", "1")):
+            i += 1
+    argv[:] = keep + [f"{k}={v}" for k, v in switches.items()]
+
+
+def apply_compiler_options(argv, opt, directory=None):
     if opt.vf_late_model:
         if opt.vf_dataset_variant:
             raise ValueError("Cannot combine model selection with a fixed collection candidate")
-        argv.append("--vf-late-model=" + opt.vf_late_model)
+        _set_switches(argv, {"--enable-vf-fusion": "true", "--vf-late-model": _snapshot_weights(opt, directory)})
         return
     mode, selected, factor = opt.vf_dataset_variant.split(":")
     if mode not in ("sim-fuse", "max-parallel", "all-op") or int(factor) not in FACTORS:
         raise ValueError(f"Unknown collection candidate {opt.vf_dataset_variant}")
     # Replacing any existing value avoids LLVM's duplicate option diagnostic.
     switches = {"--vf-fusion-mode": mode, "--enable-vf-fusion": "true", "--vf-loops-unroll-factor": factor}
-    if mode == "sim-fuse":
-        switches.update({"--vf-best-fusions-count": "32", "--vf-selected-fusion": selected})
-    argv[:] = [arg for arg in argv if arg.split("=", 1)[0] not in switches]
-    argv.extend(f"{k}={v}" for k, v in switches.items())
-    argv.append("--vf-late-input=" + str(Path(opt.vf_dataset_scratch) / CAPTURE))
+    switches.update({"--vf-best-fusions-count": "32",
+                     "--vf-selected-fusion": selected if mode == "sim-fuse" else "0"})
+    switches["--vf-late-input"] = str(Path(opt.vf_dataset_scratch) / CAPTURE)
+    _set_switches(argv, switches)
 
 
 def _read_count(path):

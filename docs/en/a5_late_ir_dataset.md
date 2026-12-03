@@ -53,8 +53,10 @@ cache stays separate.
 
 For inference, unset `TRITON_ASCEND_VF_DATASET` and pass the model to the normal
 compiler through `TRITON_ASCEND_VF_MODEL=/path/model` or the per-launch
-`vf_late_model` option. Replacing weights invalidates cached code through the
-weights' SHA-256. With neither mode selected, ordinary execution requires no
+`vf_late_model` option. Replacing weights at the same path invalidates compiled binaries
+and autotuner tile decisions using the content SHA-256. A running compiler uses
+a private verified copy for the entire sweep. Concurrent replacement during tuning
+can request a retry. With neither mode selected, ordinary execution requires no
 dataset or model package.
 
 ```bash

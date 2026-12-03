@@ -45,6 +45,8 @@ class Autotuner(KernelInterface):
         else:
             self.configs = configs
         self.keys = key
+        self._vf_model_configs = tuple((i, c) for i, c in enumerate(self.configs)
+                                       if c.kwargs.get("vf_late_model"))
         self.cache = {}
         self.arg_names = arg_names
 
@@ -168,6 +170,21 @@ class Autotuner(KernelInterface):
         except (OutOfResources, CompileTimeAssertionFailure, MLIRCompilationError):
             return [float("inf"), float("inf"), float("inf")]
 
+    def _decision_key(self, key, kwargs):
+        key = tuple(key)
+        weights = kwargs.get("vf_late_model") or os.getenv("TRITON_ASCEND_VF_MODEL")
+        overrides = getattr(self, "_vf_model_configs", ())
+        if (weights or overrides) and driver.active.get_current_target().backend == "npu":
+            from triton.backends.ascend._late_dataset import model_decision_key
+            return model_decision_key(key, weights, overrides)
+        return key
+
+    def _check_model_key(self, key, kwargs):
+        if key and isinstance(key[-1], tuple) and key[-1][:1] == ("vf-late-model/v1",):
+            if self._decision_key(key[:-1], kwargs) != key:
+                self.cache.pop(key, None)
+                raise RuntimeError("VF model weights changed during autotuning; retry the launch")
+
     def run(self, *args, **kwargs):
         self.nargs = dict(zip(self.arg_names, args))
         used_cached_result = True
@@ -178,7 +195,7 @@ class Autotuner(KernelInterface):
             for _, arg in _args.items():
                 if hasattr(arg, "dtype"):
                     key.append(str(arg.dtype))
-            key = tuple(key)
+            key = self._decision_key(key, kwargs)
             if key not in self.cache:
                 # prune configs
                 used_cached_result = False
@@ -191,6 +208,7 @@ class Autotuner(KernelInterface):
                 full_nargs = {**self.nargs, **kwargs, **self.cache[key].all_kwargs()}
                 self.pre_hook(full_nargs, reset_only=True)
                 self.configs_timings = timings
+            self._check_model_key(key, kwargs)
             config = self.cache[key]
         else:
             config = self.configs[0]
