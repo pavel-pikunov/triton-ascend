@@ -185,6 +185,12 @@ class Autotuner(KernelInterface):
                 self.cache.pop(key, None)
                 raise RuntimeError("VF model weights changed during autotuning; retry the launch")
 
+    def _pin_winner_model(self, key, launch, config=None):
+        if not (key and isinstance(key[-1], tuple) and key[-1][:1] == ("vf-late-model/v1",)):
+            return
+        from triton.backends.ascend._late_dataset import pin_winner_model
+        pin_winner_model(key[-1], launch, config)
+
     def run(self, *args, **kwargs):
         self.nargs = dict(zip(self.arg_names, args))
         used_cached_result = True
@@ -219,11 +225,10 @@ class Autotuner(KernelInterface):
         if config.pre_hook is not None:
             full_nargs = {**self.nargs, **kwargs, **config.all_kwargs()}
             config.pre_hook(full_nargs)
-        ret = self.fn.run(
-            *args,
-            **kwargs,
-            **config.all_kwargs(),
-        )
+        config_args = config.all_kwargs()
+        if len(self.configs) > 1:
+            self._pin_winner_model(key, kwargs, config_args)
+        ret = self.fn.run(*args, **kwargs, **config_args)
         self.nargs = None
         return ret
 

@@ -82,6 +82,27 @@ def model_decision_key(key, weights, configs):
     return key + (("vf-late-model/v1", weights_identity(weights) if weights else None, override),)
 
 
+def pin_winner_model(stamp, launch, config=None):
+    # Pin the *decision* across an arbitrary user pre_hook before final JIT.
+    # Preserve the normal duplicate-key diagnostics of **launch, **config.
+    _, default, overrides = stamp
+    config = {} if config is None else config
+    explicit = config.get("vf_late_model") or launch.get("vf_late_model")
+    if explicit:
+        choices = dict(identity for _, identity in overrides)
+        if default:
+            choices[default[0]] = default[1]
+        path = str(Path(explicit).resolve(strict=True))
+        if path not in choices:
+            raise RuntimeError("VF model changed after selecting the autotuner tile; retry the launch")
+        selected = (path, choices[path])
+    else:
+        selected = default
+    if selected:
+        for name, value in zip(("vf_late_model", "vf_late_model_sha256"), selected):
+            (config if name in config else launch)[name] = value
+
+
 def _snapshot_weights(opt, directory):
     # A probe sweep can take minutes. Keep one immutable generation for the
     # compiler and its predictor subprocess, even if the user replaces the file.

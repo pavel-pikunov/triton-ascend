@@ -214,6 +214,50 @@ class DatasetContract(unittest.TestCase):
                 self.assertEqual(tuner.run(64), 8)
                 self.assertEqual(len(seen), 4)
                 self.assertEqual(len(tuner.cache), 2)
+                # Replacing from a user hook after tile choice cannot pair that
+                # old tile with a new JIT generation on the final launch.
+                tuner.configs[1].pre_hook = lambda _: weights.write_bytes(b"old")
+                tuner.fn.run = lambda *a, **kw: collector.bind_weights(kw)
+                with self.assertRaisesRegex(RuntimeError, "changed"):
+                    tuner.run(64)
+
+    def test_real_jit_kernel_cache_after_same_path_replacement(self):
+        from collections import defaultdict
+        from types import MethodType
+        repo = Path(__file__).resolve().parents[4]
+        spec = importlib.util.spec_from_file_location("vf_stub.runtime.jit", repo / "python/triton/runtime/jit.py")
+        module = importlib.util.module_from_spec(spec)
+        driver = SimpleNamespace(active=SimpleNamespace(get_current_target=lambda: SimpleNamespace(backend="npu"),
+                                                         get_current_device=lambda: 0, get_current_stream=lambda _: 0))
+        backend = SimpleNamespace(parse_options=lambda kw: SimpleNamespace(**kw),
+                                  get_attrs_descriptor=lambda *_: SimpleNamespace(get_constants=lambda: ()))
+        deps = {"vf_stub.runtime": SimpleNamespace(_async_compile=None),
+                "vf_stub.runtime.driver": SimpleNamespace(driver=driver),
+                "vf_stub.compiler": SimpleNamespace(make_backend=lambda _: backend),
+                "triton._C.libtriton": SimpleNamespace(get_cache_invalidating_env_vars=lambda: {}),
+                "triton.backends.ascend._late_dataset": collector}
+        with patch.dict(sys.modules, deps), tempfile.TemporaryDirectory() as d:
+            spec.loader.exec_module(module)
+            weights = Path(d) / "model"
+            weights.write_bytes(b"a")
+            cache = defaultdict(dict)
+            fn = SimpleNamespace(pre_run_hooks=[], binder=lambda **kw: ({}, (), (), (), kw), cache=cache,
+                                 params=(), non_constexpr_indices=(), used_global_vals={})
+            builds = []
+            def compile_one(key, sig, dev, backend, target, constants, options, attrs, warmup):
+                builds.append(options.vf_late_model_sha256)
+                cache[dev][key] = result = SimpleNamespace(digest=builds[-1])
+                return result
+            fn._do_compile = compile_one
+            run = MethodType(module.JITFunction.run, fn)
+            with patch.dict(collector.os.environ, {"TRITON_ASCEND_VF_MODEL": str(weights)}, clear=True):
+                a = run(grid=(1,), warmup=True)
+                self.assertIs(run(grid=(1,), warmup=True), a)
+                weights.write_bytes(b"b")
+                b = run(grid=(1,), warmup=True)
+                self.assertIs(run(grid=(1,), warmup=True), b)
+            self.assertEqual(builds, [hashlib.sha256(x).hexdigest() for x in (b"a", b"b")])
+            self.assertNotEqual(a.digest, b.digest)
 
     def test_selection_snapshot_and_option_identity(self):
         with tempfile.TemporaryDirectory() as d, patch.dict(collector.os.environ, {}, clear=True):

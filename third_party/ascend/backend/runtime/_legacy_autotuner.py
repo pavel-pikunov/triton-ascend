@@ -2303,6 +2303,7 @@ class AutoTilingTuner(Autotuner):
             config.pre_hook(full_nargs)
         final_kwargs = dict(config.all_kwargs(), **kwargs)
         final_kwargs.update(ub_cfg)
+        self._pin_winner_model(key, final_kwargs)
         try:
             ret = self.fn.run(
                 *args,
