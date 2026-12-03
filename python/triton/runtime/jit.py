@@ -573,6 +573,19 @@ class JITFunction(KernelInterface[T]):
         target = driver.active.get_current_target()
         backend = make_backend(target)
 
+        if target.backend == "npu":
+            dataset = os.getenv("TRITON_ASCEND_VF_DATASET")
+            weights = kwargs.get("vf_late_model") or os.getenv("TRITON_ASCEND_VF_MODEL")
+            if dataset and weights:
+                raise ValueError("Choose either VF dataset collection or VF model selection")
+            if dataset and not warmup:
+                from triton.backends.ascend import _late_dataset
+                if not _late_dataset.in_collection():
+                    return _late_dataset.collect_fixed(self, args, dict(kwargs, grid=grid), dataset)
+            if weights:
+                from triton.backends.ascend._late_dataset import weights_identity
+                kwargs["vf_late_model"], kwargs["vf_late_model_sha256"] = weights_identity(weights)
+
         # Execute pre run hooks with args and kwargs
         for hook in self.pre_run_hooks:
             hook(*args, **kwargs)
@@ -584,7 +597,13 @@ class JITFunction(KernelInterface[T]):
 
         # compute cache key
         key = ''.join(sig_and_spec) + str((constexpr_vals, excess_kwargs))
-        kernel = self.cache[device].get(key, None)
+        kernel_cache = self.cache[device]
+        if kwargs.get("vf_dataset_scratch"):
+            from triton.backends.ascend._late_dataset import candidate_cache, capture_grid
+            kernel_cache = candidate_cache()
+            if warmup:
+                capture_grid(grid(bound_args) if callable(grid) else grid)
+        kernel = kernel_cache.get(key, None)
 
         if kernel is None:
             # Kernel is not cached; we have to compile.
@@ -638,6 +657,9 @@ class JITFunction(KernelInterface[T]):
                 # TODO(jlebar): In the new launch API, pass the compiler flags as a
                 # second parameter to `grid`.
                 grid = grid(bound_args)
+            if kwargs.get("vf_dataset_scratch"):
+                from triton.backends.ascend._late_dataset import capture_grid
+                capture_grid(grid)
             grid_size = len(grid)
             grid_0 = grid[0]
             grid_1 = grid[1] if grid_size > 1 else 1
@@ -763,12 +785,16 @@ class JITFunction(KernelInterface[T]):
 
     def _do_compile(self, key, signature, device, backend, target, constants, options, attrs, warmup):
         kernel_cache = self.cache[device]
+        if getattr(options, "vf_dataset_scratch", ""):
+            from triton.backends.ascend._late_dataset import candidate_cache
+            kernel_cache = candidate_cache()
 
         if self._call_hook(key, signature, device, constants, options, [attrs], warmup, before=True):
             return None
         src = self.ASTSource(self, signature, constants, attrs)
 
-        async_mode = _async_compile.active_mode.get()
+        # Scoped candidate scratch storage must last through compilation and profiling.
+        async_mode = None if getattr(options, "vf_dataset_scratch", "") else _async_compile.active_mode.get()
         if async_mode is not None:
             from triton.compiler.compiler import get_cache_key
 

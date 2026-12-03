@@ -2235,6 +2235,11 @@ class AutoTilingTuner(Autotuner):
         return key
 
     def run(self, *args, _comparison_pass=False, _comparison_tune_only=False, **kwargs):
+        dataset = os.getenv("TRITON_ASCEND_VF_DATASET")
+        if dataset and not _comparison_pass:
+            from .. import _late_dataset
+            if not _late_dataset.in_collection():
+                return _late_dataset.collect_autotuned(self, args, kwargs, dataset)
         if not _comparison_pass and npu_tuning.comparison_enabled(self):
             return npu_tuning.repeat_autotune(self, args, kwargs)
         timings = None
@@ -2269,6 +2274,9 @@ class AutoTilingTuner(Autotuner):
             config = self.cache[key]
 
         self.best_config = config
+        if dataset and cache_miss and self.enable_ubtuner:
+            from .. import _late_dataset
+            _late_dataset.collect_repaired(self, args, kwargs, dataset)
 
         if self.print_autotuning and not used_cached_result:
             print(

@@ -86,6 +86,9 @@ def do_bench_npu(
 
     # warmup kernel
     for fn in funcs:
+        prepare = getattr(fn, "_prepare_vf_sample", None)
+        if prepare is not None:
+            prepare()
         fn()
         torch.npu.synchronize()
 
@@ -181,7 +184,10 @@ def _profile_npu_batch(funcs, warmup, active, buffer, torch_path, experimental_c
     )
     with profile as prof:
         for fn in funcs:
+            prepare = getattr(fn, "_prepare_vf_sample", None)
             for _ in builtins.range(total):
+                if prepare is not None:
+                    prepare()
                 if buffer is not None:
                     buffer.sum()  # use buffer read to clear l2 cache
                     torch.npu.synchronize()
@@ -216,7 +222,10 @@ def _mspti_npu_profile(funcs, warmup, active, buffer, target_kernel_name, quanti
         raise RuntimeError(f"msPTI start failed: {result}")
     try:
         for fn in funcs:
+            prepare = getattr(fn, "_prepare_vf_sample", None)
             for _ in builtins.range(total):
+                if prepare is not None:
+                    prepare()
                 if buffer is not None:
                     buffer.sum()
                     torch.npu.synchronize()

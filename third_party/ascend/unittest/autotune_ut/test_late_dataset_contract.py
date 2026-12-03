@@ -1,0 +1,133 @@
+"""Contract tests. Run with Python alone, without installing Triton or torch."""
+import contextlib
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+path = Path(__file__).resolve().parents[2] / "backend" / "_late_dataset.py"
+spec = importlib.util.spec_from_file_location("test_ascend._late_dataset", path)
+collector = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(collector)
+
+
+class DatasetContract(unittest.TestCase):
+    def test_real_candidate_count(self):
+        for count, total in ((0, 9), (3, 20), (32, 136)):
+            seen = []
+            def visit(*item):
+                seen.append(item)
+                return count if item[0] == "sim-fuse" else None
+            collector.walk_candidates(visit)
+            self.assertEqual(len(seen), total)  # includes S0 discovery when no partition
+            self.assertEqual(len(set(seen)), total)
+            self.assertEqual(seen[-8:],
+                             [(m, None, u) for m in ("max-parallel", "all-op") for u in (1, 2, 4, 8)])
+
+    def test_compiler_options_replace_conflicting_values(self):
+        argv = ["compile", "--vf-fusion-mode=max-parallel", "--enable-vf-fusion=false", "--original=42"]
+        opt = SimpleNamespace(vf_late_model="", vf_dataset_variant="sim-fuse:7:2", vf_dataset_scratch="/tmp/test")
+        collector.apply_compiler_options(argv, opt)
+        self.assertIn("--original=42", argv)
+        self.assertIn("--vf-selected-fusion=7", argv)
+        self.assertIn("--vf-loops-unroll-factor=2", argv)
+        self.assertEqual([x for x in argv if x.startswith("--vf-fusion-mode")], ["--vf-fusion-mode=sim-fuse"])
+
+    def test_keeps_failure_tie_resume_and_binary_binding(self):
+        class Store:
+            def __init__(self):
+                self.rows = {}
+            def contains(self, identity):
+                row = self.rows.get(json.dumps(identity, sort_keys=True))
+                return row is not None and row["runtime_us"] is not None
+            def record(self, **row):
+                self.rows[json.dumps(row["identity"], sort_keys=True)] = row
+        store = Store()
+        current = {}
+        attempts = []
+        restores = []
+        @contextlib.contextmanager
+        def scratch():
+            with tempfile.TemporaryDirectory() as d:
+                token = collector._grid.set(None)
+                try:
+                    yield d
+                finally:
+                    collector._grid.reset(token)
+
+        def compile_one(opts):
+            folder = Path(opts["vf_dataset_scratch"])
+            v = opts["vf_dataset_variant"]
+            attempts.append(v)
+            if v.startswith("sim-fuse"):
+                (folder / "input.a5ir.json").write_text('{"simfuse_count":1}')
+            if v == "max-parallel:-:4":
+                raise RuntimeError("UB overflow")
+            (folder / "input.a5ir").write_bytes(b"identical model input")
+            meta = SimpleNamespace(vf_dataset_variant=v)
+            current[v] = SimpleNamespace(metadata=meta, kernel=v.encode(), packed_metadata={"kernel_name": "k"},
+                                         _init_handles=lambda: None, module=1, function=2)
+            collector.capture_grid((33,))
+            return current[v]
+
+        def make_call(opts):
+            v = opts["vf_dataset_variant"]
+            return lambda: object() if v == "all-op:-:8" else current[v]
+
+        ms = []
+        def bench(fns, **kw):
+            self.assertEqual(Path(kw.pop("prof_dir")).name, "profile")
+            self.assertEqual(kw, {"clear_l2_cache": True, "target_kernel_name": "k"})
+            fns[0]._prepare_vf_sample()
+            fns[0]()
+            ms.append(0.0125)
+            return ms[-1]
+
+        testing = ModuleType("test_ascend.testing")
+        testing.do_bench_npu = bench
+        with patch.object(collector, "_scratch", scratch), patch.dict(sys.modules, {"test_ascend.testing": testing}):
+            for _ in range(2):
+                collector._measure_all(store, compile_one, make_call, {"group": "g"}, SimpleNamespace(
+                    restore=lambda: restores.append(1)))
+        self.assertEqual(len(attempts), 2 * 12)
+        self.assertEqual(len(store.rows), 12)
+        self.assertEqual(len(ms), 10)
+        self.assertEqual(len(restores), 12)
+        self.assertEqual(sorted(row["status"] for row in store.rows.values()).count("measurement_failed"), 1)
+        self.assertEqual(sorted(row["status"] for row in store.rows.values()).count("compile_failed"), 1)
+        good = [row for row in store.rows.values() if row["status"] == "ok"]
+        self.assertEqual({row["runtime_us"] for row in good}, {12.5})
+        self.assertTrue(all(row["identity"]["grid"] == [33] for row in good))
+        self.assertEqual({row["identity"]["input_sha256"] for row in good},
+                         {hashlib.sha256(b"identical model input").hexdigest()})
+
+    def test_prediscovery_and_effective_ub_overrides(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "manifest"
+            f.write_text("{}")
+            self.assertIsNone(collector._read_count(f))
+            f.write_text('{"simfuse_count":0}')
+            self.assertEqual(collector._read_count(f), 0)
+        cfg = SimpleNamespace(all_kwargs=lambda: {"tile": 32, "multibuffer": True},
+                              ubtune_cfg={"multibuffer": False, "other": 1})
+        self.assertEqual(collector.effective_config(cfg), {"tile": 32, "multibuffer": False, "other": 1})
+
+    def test_mutated_weights_same_filename(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "model"
+            f.write_bytes(b"first")
+            p1, s1 = collector.weights_identity(f)
+            f.write_bytes(b"second")
+            p2, s2 = collector.weights_identity(f)
+            self.assertEqual(p1, p2)
+            self.assertNotEqual(s1, s2)
+
+
+if __name__ == "__main__":
+    unittest.main()

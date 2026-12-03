@@ -101,6 +101,7 @@ cann_register_kernel(const char *name, const void *data, size_t data_size,
   aclrtFuncHandle funcHandle = nullptr;
   aclRet = aclrtBinaryGetFunction(binHandle, name, &funcHandle);
   if (aclRet != ACL_SUCCESS) {
+    aclrtBinaryUnLoad(binHandle);
     printf("aclrtBinaryGetFunction failed(name = %s), 0x%x\n", name, aclRet);
     return {nullptr, nullptr};
   }
@@ -464,7 +465,25 @@ extern "C" void triton_async_launch(void* func_obj, const char* name)
 }
 #endif
 
+#ifdef TRITON_CANN_910
+// Only used for a synchronized, transient dataset candidate. Ordinary cached
+// kernels keep their existing lifetime.
+static PyObject *unloadProfiledBinary(PyObject *, PyObject *args) {
+  unsigned long long handle;
+  if (!PyArg_ParseTuple(args, "K", &handle))
+    return nullptr;
+  aclError status = aclrtBinaryUnLoad(reinterpret_cast<aclrtBinHandle>(handle));
+  if (status != ACL_SUCCESS)
+    return PyErr_Format(PyExc_RuntimeError, "aclrtBinaryUnLoad failed (0x%x)", status);
+  Py_RETURN_NONE;
+}
+#endif
+
 static PyMethodDef NpuUtilsMethods[] = {
+#ifdef TRITON_CANN_910
+    {"unload_profiled_binary", unloadProfiledBinary, METH_VARARGS,
+     "Unload a synchronized, transient profiling binary"},
+#endif
     {"load_kernel_binary", loadKernelBinary, METH_VARARGS,
      "Load NPU kernel binary into NPU driver"},
     {"get_arch", getArch, METH_VARARGS, "Get soc version of NPU"},

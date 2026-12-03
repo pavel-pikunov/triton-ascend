@@ -237,7 +237,13 @@ def compile(src, target=None, options=None, _env_vars=None):
     env_vars = get_cache_invalidating_env_vars() if _env_vars is None else _env_vars
     key = get_cache_key(src, backend, options, env_vars=env_vars)
     hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
-    fn_cache_manager = get_cache_manager(hash)
+    scratch = getattr(options, "vf_dataset_scratch", "")
+    if scratch:
+        # A collection candidate owns this directory until profiling has finished.
+        from ..runtime.cache import FileCacheManager
+        fn_cache_manager = FileCacheManager(os.path.join(scratch, hash))
+    else:
+        fn_cache_manager = get_cache_manager(hash)
     # For dumping/overriding only hash the source as we want it to be independent of triton
     # core changes to make it easier to track kernels by hash.
     enable_override = os.environ.get("TRITON_KERNEL_OVERRIDE", "0") == "1"

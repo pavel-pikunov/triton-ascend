@@ -679,6 +679,9 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
         if enable_cross_if_fusion:
             cmd_list += [f"--hfusion-enable-cross-if-fusion={enable_cross_if_fusion}"]
 
+        if opt.vf_dataset_variant or opt.vf_late_model:
+            from ._late_dataset import apply_compiler_options
+            apply_compiler_options(cmd_list, opt)
         if opt.debug or os.getenv("TRITON_PRINT_AUTOTUNING", None) == "1":
             print(f"[DEBUG] cmd_list: {' '.join(cmd_list)}")
 
@@ -995,6 +998,11 @@ class NPUOptions:
     ops_reorder: bool = None
     code_motion: bool = None
     vf_fusion_mode: str = None
+    # Late LLVM IR collection has a private cache per measured candidate.
+    vf_dataset_variant: str = ""
+    vf_dataset_scratch: str = ""
+    vf_late_model: str = ""
+    vf_late_model_sha256: str = ""
     enable_ubuf_saving: bool = None
     enable_preload: bool = None
     enable_auto_bind_sub_block: bool = None
@@ -1080,7 +1088,11 @@ class NPUOptions:
             object.__setattr__(self, "shared_mem_dynamic_size", 221184)
 
     def hash(self):
-        key = "_".join([f"{name}-{val}" for name, val in self.__dict__.items()])
+        # Scratch paths identify owned temp directories, never a compiled variant.
+        ignored = {"vf_dataset_scratch"}
+        if not (self.vf_dataset_variant or self.vf_late_model):
+            ignored.update(("vf_dataset_variant", "vf_late_model", "vf_late_model_sha256"))
+        key = "_".join([f"{name}-{val}" for name, val in self.__dict__.items() if name not in ignored])
         key = "_".join([key, get_cann_version_file_hash()])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
@@ -1145,6 +1157,9 @@ def ttir_to_npubin(mod, metadata, opt):
             + _compile_option_list
             + ["-o", bin_file]
         )
+        if opt.vf_dataset_variant or opt.vf_late_model:
+            from ._late_dataset import apply_compiler_options
+            apply_compiler_options(cmd_list, opt)
         ret = subprocess.run(cmd_list, env = env, capture_output = True, check = True)
         if not Path(bin_path).exists():
             error_msg = ret.stderr.decode('utf-8')
@@ -1245,6 +1260,8 @@ class AscendBackend(BaseBackend):
 
     def add_stages(self, stages, options):
         if self.target.backend == "npu":
+            if (options.vf_dataset_variant or options.vf_late_model) and not options.compile_on_910_95:
+                raise ValueError("Late LLVM IR collection and inference require Ascend A5")
             stages["ttir"] = lambda src, metadata: make_ttir(src, metadata, options)
             if options.force_simt_only:
                 stages["npubin"] = (
