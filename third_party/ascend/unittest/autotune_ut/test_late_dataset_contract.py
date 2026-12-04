@@ -18,6 +18,34 @@ spec.loader.exec_module(collector)
 
 
 class DatasetContract(unittest.TestCase):
+    def test_dataset_uses_mspti_without_torch_profiler(self):
+        spec = importlib.util.spec_from_file_location("isolated_testing", path.with_name("testing.py"))
+        testing = importlib.util.module_from_spec(spec)
+        triton = ModuleType("triton")
+        triton.runtime = ModuleType("triton.runtime")
+        torch = SimpleNamespace(npu=SimpleNamespace(synchronize=lambda: None))
+        mspti = ModuleType("mspti")
+        callbacks = []
+        class Monitor:
+            def start(self, capture):
+                callbacks.append(capture)
+                return 0
+            def stop(self):
+                return 0
+        mspti.KernelMonitor = Monitor
+        mspti.MsptiResult = SimpleNamespace(MSPTI_SUCCESS=0)
+        def measured():
+            callbacks[-1](SimpleNamespace(name="other", start=1, end=60))
+            callbacks[-1](SimpleNamespace(name="kernel", start=17, end=12517))
+        measured._vf_require_mspti = True
+        with patch.dict(sys.modules, {"triton": triton, "triton.runtime": triton.runtime,
+                                      "torch": torch, "torch_npu": ModuleType("torch_npu"), "mspti": mspti}), \
+                patch.dict(collector.os.environ, {"TRITON_NPU_BENCH_PROFILER_MODE": "torch_npu"}):
+            spec.loader.exec_module(testing)
+            score = testing._profile_npu_batch([measured], 1, 2, None, None, None, "kernel")
+            self.assertEqual(score*1000, 12.5)
+            self.assertEqual(len(callbacks), 1)
+
     def test_real_candidate_count(self):
         for count, total in ((0, 9), (3, 20), (32, 136)):
             seen = []
@@ -83,6 +111,7 @@ class DatasetContract(unittest.TestCase):
 
         ms = []
         def bench(fns, **kw):
+            self.assertTrue(fns[0]._vf_require_mspti)
             self.assertEqual(Path(kw.pop("prof_dir")).name, "profile")
             self.assertEqual(kw, {"clear_l2_cache": True, "target_kernel_name": "k"})
             fns[0]._prepare_vf_sample()
@@ -107,6 +136,26 @@ class DatasetContract(unittest.TestCase):
         self.assertTrue(all(row["identity"]["grid"] == [33] for row in good))
         self.assertEqual({row["identity"]["input_sha256"] for row in good},
                          {hashlib.sha256(b"identical model input").hexdigest()})
+
+        first = good[0]["identity"]
+        self.assertEqual(first["timing_source"], "mspti")
+        self.assertEqual(first["device_kernel"], "k")
+        replay = SimpleNamespace(identity=dict(first), sample_id="1"*64)
+        torch = SimpleNamespace(npu=SimpleNamespace(synchronize=lambda: None))
+        with tempfile.TemporaryDirectory() as d, patch.object(collector, "_scratch", scratch), patch.dict(
+                sys.modules, {"test_ascend.testing": testing, "torch": torch}), patch.dict(
+                collector.os.environ, {"TRITON_ASCEND_VF_RECEIPT": d+"/receipt"}):
+            def profile():
+                collector._measure_all(store, compile_one, make_call, {"group": "g"},
+                                       SimpleNamespace(restore=lambda: None), replay)
+            with self.assertRaises(SystemExit) as stop:
+                profile()
+            self.assertEqual(stop.exception.code, 0)
+            self.assertEqual(json.loads(Path(d, "receipt").read_text())["sample_id"], replay.sample_id)
+            self.assertEqual(len(ms), 10)
+            replay.identity["binary_sha256"] = "0"*64
+            with self.assertRaisesRegex(RuntimeError, "differs"):
+                profile()
 
     def test_prediscovery_and_effective_ub_overrides(self):
         with tempfile.TemporaryDirectory() as d:

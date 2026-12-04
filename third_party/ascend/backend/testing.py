@@ -165,6 +165,8 @@ def _profile_npu_batch(funcs, warmup, active, buffer, torch_path, experimental_c
     import torch_npu
 
     mode = os.getenv("TRITON_NPU_BENCH_PROFILER_MODE", "torch_npu").strip().lower()
+    if any(getattr(fn, "_vf_require_mspti", False) for fn in funcs):
+        mode = "mspti"
     if mode not in ("torch_npu", "mspti"):
         raise ValueError("Invalid TRITON_NPU_BENCH_PROFILER_MODE")
     if mode == "mspti":

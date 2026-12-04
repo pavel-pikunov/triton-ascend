@@ -17,6 +17,7 @@ _cache = ContextVar("vf_candidate_cache", default=None)
 _grid = ContextVar("vf_candidate_grid", default=None)
 FACTORS = (1, 2, 4, 8)
 CAPTURE = "input.a5ir"
+VF_INSTR_REPLAY_VERSION = 1
 
 
 def in_collection():
@@ -284,7 +285,7 @@ def _provenance():
                 if "TRITON_NPU_BENCH_" + k in os.environ}}
 
 
-def _measure_all(dataset, compile_one, prepare_call, common, snapshots):
+def _measure_all(dataset, compile_one, prepare_call, common, snapshots, replay=None):
     from .testing import do_bench_npu
 
     completed = failed = 0
@@ -302,6 +303,8 @@ def _measure_all(dataset, compile_one, prepare_call, common, snapshots):
                 if hasattr(kernel, "result"):
                     kernel = kernel.result()
             except Exception as exc:
+                if replay is not None:
+                    raise
                 count = _read_count(manifest) if mode == "sim-fuse" else None
                 if count is not None and selected >= count:
                     return count
@@ -324,19 +327,36 @@ def _measure_all(dataset, compile_one, prepare_call, common, snapshots):
             if _grid.get() is None:
                 raise RuntimeError("Missing launch grid from the compiled JIT specialization")
             identity["grid"] = list(_grid.get())
-            if dataset.contains(identity):
-                completed += 1
-                return count
             name = kernel.packed_metadata["kernel_name"]
             if not name:
                 raise RuntimeError("No device kernel name for target-only profiling")
+            identity.update(device_kernel=name, timing_source="mspti")
+            if replay is None and dataset.contains(identity):
+                completed += 1
+                return count
             call = prepare_call(options)
 
             def measured():
                 if call() is not kernel:
                     raise RuntimeError("JIT returned a different binary during profiling")
 
+            if replay is not None:
+                # An isolated process under msOpProf. Never invoke the timing
+                # profiler or change the dataset in this branch.
+                if _json_hash(identity) != _json_hash(replay.identity):
+                    raise RuntimeError("VF replay grid, binary, input or launch differs from measured sample")
+                import torch
+                snapshots.restore()
+                kernel._init_handles()
+                torch.npu.synchronize()
+                measured()
+                torch.npu.synchronize()
+                with open(os.environ["TRITON_ASCEND_VF_RECEIPT"], "x") as out:
+                    json.dump(dict(sample_id=replay.sample_id, binary_sha256=identity["binary_sha256"],
+                                   input_sha256=identity["input_sha256"]), out)
+                raise SystemExit(0)
             measured._prepare_vf_sample = snapshots.restore
+            measured._vf_require_mspti = True
             try:
                 # The stock benchmark returns milliseconds, including its
                 # requested trim, repeats and retries. Only device rows count.
@@ -356,6 +376,10 @@ def _measure_all(dataset, compile_one, prepare_call, common, snapshots):
                 dataset.record(identity=identity, model_input=model_input, runtime_us=score_us, status="ok")
                 completed += 1
             return count
+    if replay is not None:
+        meta = replay.identity
+        visit(meta["fusion"], meta["selected"], meta["unroll"])
+        raise RuntimeError("requested VF replay candidate is unavailable")
     walk_candidates(visit)
     return completed, failed
 
@@ -379,6 +403,8 @@ def _collect(fn, args, kwargs, path, tuner=None, repaired=None):
         raise RuntimeError("VF dataset collection requires the CANN 9.1+ A5 binary API")
     source = _jit(fn)
     environment = _provenance()
+    environment.setdefault("benchmark", {})["PROFILER_MODE"] = "mspti"
+    replay_id = os.getenv("TRITON_ASCEND_VF_REPLAY_ID")
     named = dict(zip(source.arg_names, args), **kwargs)
     group = _json_hash({"fn": source.cache_key, "args": describe(named), "stack": environment})
     # Generate this key's full list even if an earlier ordinary run
@@ -428,8 +454,14 @@ def _collect(fn, args, kwargs, path, tuner=None, repaired=None):
         snapshots = Snapshots((args, kwargs))
         measured = missed = 0
         try:
-            with Dataset(path) as dataset:
+            with (Dataset(path, read_only=True) if replay_id else Dataset(path)) as dataset:
+                replay = dataset.get(replay_id) if replay_id else None
+                if replay and replay.group != group:
+                    raise RuntimeError("Run the original workload with only the requested VF launch")
                 for index, config in enumerate(configs):
+                    if replay and (indices[index] != replay.identity["config_index"] or
+                                   specs[index] != replay.identity["autotune"]):
+                        continue
                     original = options_for(config)
                     if config is not None and kwargs.keys() & config.kwargs.keys():
                         raise ValueError("Conflicting launch and autotuner parameters")
@@ -455,9 +487,14 @@ def _collect(fn, args, kwargs, path, tuner=None, repaired=None):
                         callback = working._make_kernel_call(*args, config=config, **dict(kwargs, **opts))
                         return lambda: callback(warmup=False)
 
+                    if replay:
+                        _measure_all(dataset, compile_one, make_call, common, snapshots, replay)
+                        raise RuntimeError("isolated VF replay returned unexpectedly")
                     ok, failed = _measure_all(dataset, compile_one, make_call, common, snapshots)
                     measured += ok
                     missed += failed
+                if replay:
+                    raise RuntimeError("requested VF tile is unavailable in this workload")
         finally:
             snapshots.restore()
         if measured and not missed:
