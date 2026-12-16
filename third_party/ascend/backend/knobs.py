@@ -61,6 +61,11 @@ class ascend_knobs(_knobs.base_knobs):
     enable_ubtuner: str = _knobs.env_str("TRITON_ENABLE_UBTUNER", "")
     autotune_parallel_compile: bool = _knobs.env_bool("TRITON_AUTOTUNE_PARALLEL_COMPILE", True)
     bench_method: str = _knobs.env_str("TRITON_BENCH_METHOD", "default")
+    bench_reliable: bool = _knobs.env_bool("TRITON_NPU_BENCH_RELIABLE", False)
+
+    @property
+    def use_reliable_bench(self):
+        return self.bench_reliable and self.bench_method.lower() == "npu"
 
     # Launcher / runtime switches.
     compile_only: bool = _knobs.env_bool("TRITON_COMPILE_ONLY", False)
@@ -87,6 +92,17 @@ _COMPILE_ENV_VARS = (
 _AUTOTUNE_ENV_VARS = (
     "TRITON_ENABLE_UBTUNER",
     "TRITON_BENCH_METHOD",
+    "TRITON_NPU_BENCH_RELIABLE",
+    "TRITON_NPU_BENCH_ACTIVE",
+    "TRITON_NPU_BENCH_STABILITY_RUNS",
+    "TRITON_NPU_BENCH_STABILITY_TOLERANCE",
+    "TRITON_NPU_BENCH_LOWER_QUANTILE",
+    "TRITON_NPU_BENCH_UPPER_QUANTILE",
+    "TRITON_NPU_BENCH_MEASURE_BUDGET_MS",
+    "TRITON_NPU_BENCH_MAX_RETRIES",
+    "TRITON_NPU_BENCH_CACHE_MODE",
+    "TRITON_NPU_BENCH_PROFILER_MODE",
+    "TRITON_NPU_BENCH_SINGLE_CONFIG",
 )
 
 # Modules that imported ``get_cache_invalidating_env_vars`` by value.  Only

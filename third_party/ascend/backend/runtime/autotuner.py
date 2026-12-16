@@ -46,6 +46,7 @@ from triton import knobs
 from triton._C.libtriton import get_cache_invalidating_env_vars
 from triton.runtime.autotuner import Autotuner, Config
 from triton.runtime.jit import MockTensor, compute_cache_key
+from .. import _autotune_comparison as comparison
 from triton.backends.ascend.utils import (_InternalNPUOptionInt, _remove_deprecated_npu_options,
                                           _RESERVED_NPU_OPTION_NAMES, _multibuffer_mode_to_tuple,
                                           is_register_based_arch)
@@ -428,6 +429,7 @@ class AutoTilingTuner(Autotuner):
             cache_results=cache_results,
         )
         self.user_defined_do_bench = do_bench is not None
+        comparison.initialize(self)
         self.hints = reserved_hints
         # Retain user hints to reconsider defaults when a launch supplies a mode.
         self._raw_config_hints = raw_config_hints
@@ -2205,6 +2207,8 @@ class AutoTilingTuner(Autotuner):
         hints = getattr(self, "hints", {})
         if hints.get("vf_first_stage_top_k"):
             key.append(("vf_first_stage_top_k", hints["vf_first_stage_top_k"]))
+        if knobs.ascend.use_reliable_bench and not self.user_defined_do_bench:
+            key.append(("bench_reliable", True))
 
         key = tuple(key)
         if key not in self.cache:
@@ -2246,6 +2250,8 @@ class AutoTilingTuner(Autotuner):
                 self._user_config_diagnostics.reset_configs(expanded_user_configs)
             self.configs = generated_configs + expanded_user_configs
             if hints.get("vf_first_stage_top_k"):
+                # Preserve the original indices of every unroll factor for reports and CSV.
+                self._vf_candidates = self.configs
                 self._unroll_groups = _group_unroll_configs(self.configs)
                 self.configs = list(self._unroll_groups)
         return key
@@ -2285,7 +2291,9 @@ class AutoTilingTuner(Autotuner):
             else:
                 self._record_user_config(config, "invalid_timing", f"source={source}; No finite benchmark timing.")
 
-    def run(self, *args, **kwargs):
+    def run(self, *args, _comparison_pass=False, **kwargs):
+        if not _comparison_pass and comparison.comparison_enabled(self):
+            return comparison.repeat_autotune(self, args, kwargs)
         configs = getattr(self, "_expanded_user_configs", getattr(self, "user_configs", []))
         self._user_config_diagnostics = _UserConfigDiagnostics(configs) if knobs.autotuning.print and configs else None
         try:
@@ -2298,6 +2306,9 @@ class AutoTilingTuner(Autotuner):
             if self._user_config_diagnostics is not None:
                 self._user_config_diagnostics.report()
             self._user_config_diagnostics = None
+            self._score_reports = None
+            self._autotune_selection = None
+            self._autotune_timing = None
 
     def _default_block_batching(self, options):
         # Apply after Config/caller options are combined, preserving explicit
@@ -2305,31 +2316,41 @@ class AutoTilingTuner(Autotuner):
         if "block_batching_factor" not in getattr(self, "arg_names", ()):
             options.setdefault("block_batching_factor", 1)
 
-    def _run_autotune(self, *args, **kwargs):
+    def _run_autotune(self, *args, _comparison_tune_only=False, **kwargs):
+        comparison.start_timing(self)
         kwargs = _remove_deprecated_npu_options(kwargs)
         self._inject_grid_num_tiles(kwargs)
-        key = self.generate_key_and_configs(*args, **kwargs)
+        key = comparison.call_stage(self, "generation_pruning", self.generate_key_and_configs, *args, **kwargs)
         cache_miss = key not in self.cache
+        comparison.capture_selection(self, key, cache_miss)
+        self._score_reports = comparison.capture_reports(self, cache_miss)
         top_k = getattr(self, "hints", {}).get("vf_first_stage_top_k", 0)
         did_benchmark = False
         disk_cache_hit = False
         single_config_cache_pending = False
         if cache_miss:
             # prune configs
-            pruned_configs = self.prune_configs(kwargs)
+            comparison.begin_stage(self, "Generation/pruning",
+                                   f"Initial combinations: {len(comparison.candidates(self))}")
+            pruned_configs = comparison.call_stage(self, "generation_pruning", self.prune_configs, kwargs)
+            comparison.log_candidates(self, "Pruning result", len(pruned_configs),
+                                      len(getattr(self, "configs", pruned_configs)))
             diagnostics = self._user_config_diagnostics
             if diagnostics is not None:
                 active = set(pruned_configs)
                 for config, _, _ in diagnostics.results:
                     if config not in active:
                         diagnostics.record(config, "pruned", "Excluded from the initial benchmark.")
-            if top_k or self.enable_ubtuner or len(pruned_configs) > 1:
+            if top_k or self.enable_ubtuner or len(pruned_configs) > 1 or comparison.profile_single(self):
                 screening = {}
 
                 def benchmark():
                     nonlocal did_benchmark
                     did_benchmark = True
                     bench_start = time.time()
+                    if top_k:
+                        comparison.begin_stage(self, "VF stage 1",
+                                               f"{len(pruned_configs)} candidates at U1, top {top_k}")
                     timings = self._batch_bench(*args, configs=pruned_configs, **kwargs)
                     if top_k:
                         screening.update(timings)
@@ -2342,7 +2363,8 @@ class AutoTilingTuner(Autotuner):
                     self.configs_timings = timings
                     self._record_user_timings(timings)
 
-                if self.cache_results:
+                # Comparison runs must measure fresh decisions, retaining the JIT cache.
+                if self.cache_results and self._autotune_comparison is None:
                     cache_configs = pruned_configs
                     if top_k:
                         cache_configs = [cfg for base in pruned_configs for cfg in self._unroll_groups[base]]
@@ -2368,6 +2390,8 @@ class AutoTilingTuner(Autotuner):
                     self._record_user_config(user_config, "skipped_cache_hit")
 
         self.best_config = config
+        if did_benchmark:
+            comparison.record_scored_candidates(self, self.configs_timings)
 
         if knobs.autotuning.print and did_benchmark:
             all_args = {**self.nargs, **kwargs}
@@ -2379,12 +2403,22 @@ class AutoTilingTuner(Autotuner):
                 key_names.append("multibuffer_mode")
             if top_k:
                 key_names.append("vf_first_stage_top_k")
+            if knobs.ascend.use_reliable_bench and not self.user_defined_do_bench:
+                key_names.append("bench_reliable")
             key_fields = ", ".join(f"{name}={value[1]!r}" if isinstance(value, tuple) and len(value) == 2
                                    and value[0] == name else f"{name}={value!r}" for name, value in zip(key_names, key))
             print(f"Triton autotuning for function {self.base_fn.__name__},\n"
                   f"with key fields as {key_fields},\n"
                   f"finished after {self.bench_time:.2f}s; best config selected: {self.best_config};")
             self._print_benchmark_results(self.configs_timings)
+
+        comparison.record_comparison(self, config, self.configs_timings if did_benchmark else None, cache_miss)
+        timing = comparison.finish_timing(self, cache_miss and not disk_cache_hit)
+        if not disk_cache_hit:
+            comparison.print_winner(self, config, self._score_reports, timing)
+        if _comparison_tune_only and cache_miss:
+            self.nargs = None
+            return None
 
         if did_benchmark and self.auto_profile_dir is not None:
             self._profile(*args, config=self.best_config, **kwargs)
@@ -2601,13 +2635,21 @@ class AutoTilingTuner(Autotuner):
         finalists = sorted(baseline, key=baseline.get)[:self.hints["vf_first_stage_top_k"]]
         # Remeasure factor 1 alongside the other factors to compare only fresh scores.
         configs = [cfg for base in finalists for cfg in self._unroll_groups[base]]
+        comparison.begin_stage(self, "VF stage 2", f"{len(finalists)} finalists, {len(configs)} candidates")
+        previous = self._score_reports.get(finalists[0]) if self._score_reports is not None else None
         timings = self._batch_bench(*args, configs=configs, _allow_empty=True, **kwargs)
-        return valid(timings) or baseline
+        refined = valid(timings)
+        if not refined:
+            if previous is not None:
+                self._score_reports[finalists[0]] = previous
+            return baseline
+        return refined
 
     def _batch_bench(self, *args, configs, _allow_empty=False, **kwargs):
         from triton.compiler.errors import CompileTimeAssertionFailure, MLIRCompilationError
         from triton.runtime.errors import OutOfResources
 
+        compile_start = comparison.begin_stage(self, "Compilation", f"Starting: {len(configs)} candidates")
         kernels_call = {}
         for config in configs:
             try:
@@ -2623,6 +2665,8 @@ class AutoTilingTuner(Autotuner):
         kernels_call = {config: kernels_call[config] for config in active_configs}
 
         if not kernels_call:
+            comparison.end_stage(self, "compilation", compile_start)
+            comparison.compilation_result(self, configs, {})
             if _allow_empty:
                 return {}
             details = []
@@ -2720,19 +2764,21 @@ class AutoTilingTuner(Autotuner):
                     self._record_user_config(config, "evaluation_failed", exc=e)
                     raise
 
+        comparison.end_stage(self, "compilation", compile_start)
+        comparison.compilation_result(self, configs, run_fns)
         if len(run_fns) == 0:
             if _allow_empty:
                 return {}
             raise RuntimeError(f"No valid triton configs. {type(exc).__name__}: {exc} \nStack trace: {exc_stack}")
 
-        if len(run_fns) == 1:
-            # we ignore expensive profiling method when only single config is left
-            return {config: self._bench_config(config, fn) for config, fn in run_fns.items()}
+        if len(run_fns) == 1 and not comparison.profile_single(self):
+            return comparison.bench_events(self, run_fns)
 
         parser_mode = getattr(self, "parser_mode", None) or "vector"
         cv_parse_result = getattr(self, "cv_parse_result", None)
-        if parser_mode in ("cube", "mix") and cv_parse_result is not None:
-            run_fns = self._prune_by_time_limit(run_fns)
+        cv_mode = parser_mode in ("cube", "mix") and cv_parse_result is not None and len(run_fns) > 1
+        if cv_mode:
+            run_fns = comparison.call_stage(self, "slow_filter", self._prune_by_time_limit, run_fns)
 
         use_profiling = knobs.ascend.bench_method.lower() == "npu"
         # Respect user-provided benchmarkers even when NPU profiling mode is enabled.
@@ -2740,19 +2786,28 @@ class AutoTilingTuner(Autotuner):
         if use_npu_profiling:
             from ..testing import ProfilerResultMismatchError, do_bench_npu
 
-            cv_mode = parser_mode in ("cube", "mix") and cv_parse_result is not None
             warmup = getattr(self, "cv_warmup", 5) if cv_mode else 5
             active = getattr(self, "cv_repeat", 30) if cv_mode else 30
             target_kernel_name = self._resolve_target_kernel_name(kernels_call, run_fns.keys())
+            stats = [] if getattr(self, "_score_reports", None) is not None else None
             try:
-                time_cost = do_bench_npu(
+                time_cost = comparison.call_stage(
+                    self,
+                    "measurements",
+                    do_bench_npu,
                     list(run_fns.values()),
                     warmup=warmup,
                     active=active,
                     clear_l2_cache=True,
                     target_kernel_name=target_kernel_name,
+                    _active_limit=active if cv_mode else None,
+                    _stats=stats,
                 )
+                if len(run_fns) == 1:
+                    time_cost = [time_cost]
                 assert len(time_cost) == len(run_fns)
+                if stats is not None:
+                    comparison.profile_scores(self._score_reports, run_fns, time_cost, stats)
                 timings = dict(zip(run_fns.keys(), time_cost))
                 self._record_user_timings(timings)
                 return timings
@@ -2764,9 +2819,7 @@ class AutoTilingTuner(Autotuner):
                     RuntimeWarning,
                     stacklevel=2,
                 )
-                return {config: self._bench_config(config, fn) for config, fn in run_fns.items()}
-        else:
-            return {config: self._bench_config(config, fn) for config, fn in run_fns.items()}
+        return comparison.bench_events(self, run_fns)
 
     def _resolve_target_kernel_name(self, kernels_call, configs) -> Optional[str]:
         for config in configs:
